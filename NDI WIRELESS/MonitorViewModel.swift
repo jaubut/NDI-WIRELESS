@@ -45,6 +45,8 @@ final class MonitorViewModel {
     var activeTools: Set<MonitorTool> = []
     /// Selected sources whose sender advertises PTZ (1 Hz poll).
     var ptzCapableSources: Set<String> = []
+    /// The single source currently playing live audio, or `nil` when muted (default on launch).
+    var activeAudioSourceID: String? = nil
 
     // MARK: - Private
 
@@ -269,6 +271,7 @@ final class MonitorViewModel {
 
     func stopReceiving(_ source: NDISource) {
         settleScreenshotSelection()
+        if activeAudioSourceID == source.id { muteAudio() }
         stopPTZIfMoved(source.id)
         selectedSources.removeAll { $0 == source.id }
         receiveTasks[source.id]?.cancel()
@@ -371,10 +374,9 @@ final class MonitorViewModel {
                 }
             }
 
-            connectionState[sourceID] = Self.connectionState(
-                from: snapshot,
-                previous: connectionState[sourceID]
-            )
+            let newState = Self.connectionState(from: snapshot, previous: connectionState[sourceID])
+            connectionState[sourceID] = newState
+            handleConnectionStateChange(for: sourceID, state: newState)
         }
     }
 
@@ -399,13 +401,6 @@ final class MonitorViewModel {
             return .reconnecting(since: since)
         }
         return .reconnecting(since: now)
-    }
-
-    // MARK: - Audio
-
-    /// For the meter view, which pulls at its own rate. Never stored in observed state.
-    func audioLevels(for sourceID: String) -> AudioLevels? {
-        sourceIndex[sourceID].flatMap { service.audioLevels(for: $0) }
     }
 
     // MARK: - Network path
@@ -543,10 +538,6 @@ final class MonitorViewModel {
         activeTools.contains(.histogram)
     }
 
-    var isAudioMeterActive: Bool {
-        activeTools.contains(.audioMeters)
-    }
-
     /// Compute histogram for a given source's current frame on a background thread.
     func updateHistogram(for sourceID: String) {
         guard isHistogramActive, let frame = frames[sourceID] else {
@@ -568,10 +559,12 @@ final class MonitorViewModel {
     func selectPrimary(_ source: NDISource) {
         primarySourceID = source.id
         layoutMode = .single
+        reconcileAudioForActiveView()
     }
 
     func stopAll() {
         settleScreenshotSelection()
+        muteAudio()
         // Cancel first, then stop — the same order as `stopReceiving(_:)`, so no stop
         // ever reaches the transport while a receive task is still writing frames.
         selectedSources.forEach(stopPTZIfMoved)

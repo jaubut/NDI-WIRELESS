@@ -63,14 +63,19 @@ struct MultiViewGrid: View {
             .padding(4)
         }
         .overlay(alignment: .topTrailing) {
-            if viewModel.isAudioMeterActive {
-                AudioMeterView(
-                    levels: { viewModel.audioLevels(for: source.id) },
-                    barHeight: 50,
-                    barWidth: 5
-                )
-                .padding(4)
+            HStack(alignment: .top, spacing: 6) {
+                if viewModel.isChromeVisible || viewModel.isAudioActive(for: source.id) {
+                    audioToggleButton(for: source)
+                }
+                if viewModel.isAudioMeterActive {
+                    AudioMeterView(
+                        levels: { viewModel.audioLevels(for: source.id) },
+                        barHeight: 50,
+                        barWidth: 5
+                    )
+                }
             }
+            .padding(4)
         }
         .overlay(alignment: .bottomLeading) {
             Text(source.name)
@@ -97,6 +102,27 @@ struct MultiViewGrid: View {
         .onChange(of: viewModel.frames[source.id]) {
             viewModel.updateHistogram(for: source.id)
         }
+    }
+
+    private func audioToggleButton(for source: NDISource) -> some View {
+        let isActive = viewModel.isAudioActive(for: source.id)
+        return Button {
+            viewModel.toggleAudio(for: source.id)
+        } label: {
+            Image(systemName: isActive ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isActive ? .yellow : .white)
+                .frame(width: 32, height: 32)
+                .background(.black.opacity(0.6), in: Circle())
+                .overlay(
+                    Circle().stroke(isActive ? Color.yellow.opacity(0.85) : .clear, lineWidth: 1.5)
+                )
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isActive ? "Mute \(source.name)" : "Listen to \(source.name)")
+        .accessibilityValue(isActive ? "Audio on" : "Muted")
     }
 
     private func fpsBadge(for sourceID: String) -> some View {

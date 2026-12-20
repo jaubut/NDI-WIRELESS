@@ -112,9 +112,22 @@ struct ContentView: View {
             setKeepAwake(!isEmpty)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { setKeepAwake(!viewModel.selectedSources.isEmpty) }
+            if phase == .active {
+                setKeepAwake(!viewModel.selectedSources.isEmpty)
+            } else {
+                viewModel.handleAppInactive()
+            }
         }
-        .onDisappear { setKeepAwake(false) }
+        .onChange(of: viewModel.layoutMode) { _, _ in
+            viewModel.reconcileAudioForActiveView()
+        }
+        .onChange(of: viewModel.primarySourceID) { _, _ in
+            viewModel.reconcileAudioForActiveView()
+        }
+        .onDisappear {
+            setKeepAwake(false)
+            viewModel.handleAppInactive()
+        }
         .preferredColorScheme(.dark)
     }
 

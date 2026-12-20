@@ -132,12 +132,15 @@ struct SingleMonitorView: View {
     @ViewBuilder
     private var overlayLayer: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 SourceStatusChip(state: status)
                 if bandwidth.isProxy {
                     ProxyBadge()
                 }
                 Spacer()
+                if let id = sourceID, viewModel.isChromeVisible || viewModel.isAudioActive(for: id) {
+                    audioToggleButton(for: id)
+                }
                 if viewModel.isAudioMeterActive, let id = sourceID {
                     AudioMeterView(levels: { viewModel.audioLevels(for: id) })
                 }
@@ -179,5 +182,26 @@ struct SingleMonitorView: View {
             }
         }
         .padding(12)
+    }
+
+    private func audioToggleButton(for id: String) -> some View {
+        let isActive = viewModel.isAudioActive(for: id)
+        let name = source?.name ?? "stream"
+        return Button {
+            viewModel.toggleAudio(for: id)
+        } label: {
+            Image(systemName: isActive ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(isActive ? .yellow : .white)
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.6), in: Circle())
+                .overlay(
+                    Circle().stroke(isActive ? Color.yellow.opacity(0.85) : .clear, lineWidth: 1.5)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isActive ? "Mute audio" : "Unmute audio")
+        .accessibilityValue(isActive ? "Audio on" : "Muted")
+        .accessibilityHint("Toggles live audio playback for \(name)")
     }
 }

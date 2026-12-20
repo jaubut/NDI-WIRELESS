@@ -54,16 +54,22 @@ import Synchronization
 /// the same lock `close()` takes, so a stats pull can never overlap the destroy.
 /// `nonisolated` on the declaration, not left to inference: the module defaults to
 /// MainActor, and this handle is read and closed from the detached capture loop.
-private nonisolated final class ReceiverHandle: @unchecked Sendable {
+private nonisolated final class ReceiverHandle: NDIAudioPullSource, @unchecked Sendable {
+    private nonisolated struct AudioState {
+        var isClosed = false
+        var isPlaybackActive = false
+    }
+
     let stats = FrameStatsAccumulator()
     let audio = AudioLevelMeter()
 
-    /// Pulled by the owning loop only, which is why it needs no lock: the loop has
-    /// finished by the time `close()` runs.
+    /// Video is pulled by the owning loop only; audio pulls (metering or live playback)
+    /// are serialized through `audioLock` so they never overlap each other or `close()`.
     let framesync: NDIlib_framesync_instance_t
 
     private let recv: NDIlib_recv_instance_t
     private let isClosed = Mutex(false)
+    private let audioLock = Mutex(AudioState())
 
     /// The capture loop, so a stop path can cancel it. Written and read on the main
     /// actor only — the loop itself never touches it.
@@ -81,8 +87,84 @@ private nonisolated final class ReceiverHandle: @unchecked Sendable {
         }
     }
 
+    func setAudioPlaybackActive(_ active: Bool) {
+        audioLock.withLock { (state: inout AudioState) -> Void in
+            guard !state.isClosed else { return }
+            state.isPlaybackActive = active
+        }
+    }
+
+    /// Meter audio from the video capture loop only when live playback is not pulling
+    /// from this framesync, so the two never compete for the same audio queue.
+    func meterAudioIfIdle(samplesPerTick: Int32) {
+        _ = audioLock.withLockIfAvailable { (state: inout AudioState) -> Void in
+            guard !state.isClosed, !state.isPlaybackActive else { return }
+            var audioFrame = NDIlib_audio_frame_v2_t()
+            NDIlib_framesync_capture_audio(framesync, &audioFrame, 0, 0, samplesPerTick)
+            defer { NDIlib_framesync_free_audio(framesync, &audioFrame) }
+
+            if let data = audioFrame.p_data, audioFrame.no_channels > 0, audioFrame.no_samples > 0 {
+                audio.record(peaks: AudioLevelMeter.peaks(
+                    planar: UnsafePointer(data),
+                    channelStrideInBytes: Int(audioFrame.channel_stride_in_bytes),
+                    channels: Int(audioFrame.no_channels),
+                    samples: Int(audioFrame.no_samples)
+                ))
+            }
+        }
+    }
+
+    /// Real-time audio render callback entry point. Uses `withLockIfAvailable` so it
+    /// never blocks the audio thread and never races with `close()` / destroy.
+    func pullStereoAudio(
+        sampleRate: Int32,
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frameCount: Int
+    ) -> Bool {
+        let pulled = audioLock.withLockIfAvailable { (state: inout AudioState) -> Bool in
+            guard !state.isClosed else { return false }
+
+            var audioFrame = NDIlib_audio_frame_v3_t()
+            NDIlib_framesync_capture_audio_v2(
+                framesync,
+                &audioFrame,
+                sampleRate,
+                0,
+                Int32(frameCount)
+            )
+            defer { NDIlib_framesync_free_audio_v2(framesync, &audioFrame) }
+
+            let sourceData: UnsafeRawPointer? = (audioFrame.FourCC == NDIlib_FourCC_audio_type_FLTP)
+                ? audioFrame.p_data.map { UnsafeRawPointer($0) }
+                : nil
+
+            let peaks = NDIAudioBufferCopy.copyPlanarFloat32(
+                from: sourceData,
+                channelStrideInBytes: Int(audioFrame.channel_stride_in_bytes),
+                channelCount: Int(audioFrame.no_channels),
+                sampleCount: Int(audioFrame.no_samples),
+                toLeft: left,
+                toRight: right,
+                frameCount: frameCount
+            )
+
+            if let peaks {
+                audio.tryRecordStereo(left: peaks.leftPeak, right: peaks.rightPeak)
+            }
+            return true
+        }
+        return pulled ?? false
+    }
+
     /// Destroy the pair. Called by the owning loop on its way out, and by nobody else.
     func close() {
+        // Lock and mark audio closed first so any in-flight audio render callback finishes
+        // before `NDIlib_framesync_destroy` is ever called.
+        audioLock.withLock { (state: inout AudioState) -> Void in
+            state.isClosed = true
+            state.isPlaybackActive = false
+        }
         isClosed.withLock { (closed: inout Bool) -> Void in
             guard !closed else { return }
             closed = true
@@ -101,6 +183,8 @@ final class RealNDIService: NDIService {
     private var findInstance: NDIlib_find_instance_t?
     private var discoveryTask: Task<Void, Never>?
     private var receivers: [String: ReceiverHandle] = [:]
+    private let audioPlayer = NDIAudioPlayer()
+    private var activeAudioSourceID: String?
 
     init() {
         NDIlib_initialize()
@@ -174,8 +258,9 @@ final class RealNDIService: NDIService {
 
     func startReceiving(from source: NDISource, bandwidth: NDIBandwidthMode) -> AsyncStream<CGImage> {
         // Cancels any previous receiver for this id and drops its bookkeeping; that
-        // loop destroys its own pair as it unwinds.
-        stopReceiving(from: source)
+        // loop destroys its own pair as it unwinds. Preserve active audio selection so
+        // bandwidth swaps and reconnect rebuilds re-attach seamlessly.
+        detachReceiver(for: source.id, preserveAudioSelection: true)
 
         let sourceID = source.id
 
@@ -219,6 +304,10 @@ final class RealNDIService: NDIService {
 
             let handle = ReceiverHandle(recv: recvInstance, framesync: framesyncInstance)
             self?.receivers[sourceID] = handle
+            if self?.activeAudioSourceID == sourceID {
+                handle.setAudioPlaybackActive(true)
+                self?.audioPlayer.start(source: handle)
+            }
 
             let task = Task.detached {
                 let framesync = handle.framesync
@@ -251,7 +340,7 @@ final class RealNDIService: NDIService {
 
                     NDIlib_framesync_free_video(framesync, &videoFrame)
 
-                    Self.meterAudio(framesync: framesync, into: handle.audio)
+                    handle.meterAudioIfIdle(samplesPerTick: Self.audioSamplesPerTick)
 
                     // ~30fps capture rate
                     try? await Task.sleep(for: .milliseconds(33))
@@ -274,11 +363,28 @@ final class RealNDIService: NDIService {
     }
 
     func stopReceiving(from source: NDISource) {
-        guard let handle = receivers.removeValue(forKey: source.id) else { return }
+        detachReceiver(for: source.id, preserveAudioSelection: false)
+    }
+
+    private func detachReceiver(for sourceID: String, preserveAudioSelection: Bool) {
+        if activeAudioSourceID == sourceID {
+            receivers[sourceID]?.setAudioPlaybackActive(false)
+            audioPlayer.stop()
+            if !preserveAudioSelection {
+                activeAudioSourceID = nil
+            }
+        }
+        guard let handle = receivers.removeValue(forKey: sourceID) else { return }
         handle.cancel()
     }
 
     func stopAll() {
+        activeAudioSourceID = nil
+        for handle in receivers.values {
+            handle.setAudioPlaybackActive(false)
+        }
+        audioPlayer.stop()
+
         for handle in receivers.values {
             handle.cancel()
         }
@@ -339,6 +445,26 @@ final class RealNDIService: NDIService {
         receivers[source.id]?.audio.snapshot()
     }
 
+    func setAudioPlaybackSource(_ source: NDISource?) {
+        if let previousID = activeAudioSourceID, previousID != source?.id {
+            receivers[previousID]?.setAudioPlaybackActive(false)
+        }
+
+        guard let source else {
+            activeAudioSourceID = nil
+            audioPlayer.stop()
+            return
+        }
+
+        activeAudioSourceID = source.id
+        if let handle = receivers[source.id] {
+            handle.setAudioPlaybackActive(true)
+            audioPlayer.start(source: handle)
+        } else {
+            audioPlayer.stop()
+        }
+    }
+
     // MARK: - PTZ
 
     /// The sender advertises PTZ in its capabilities metadata. Until that metadata has
@@ -370,30 +496,9 @@ final class RealNDIService: NDIService {
 
     // MARK: - Private Helpers
 
-    /// Audio pulled per capture tick. 1600 samples is one 33 ms tick at 48 kHz. The frame
-    /// sync resamples to whatever is asked for, and nobody listens to this audio, so
-    /// the only cost of a mismatch is a few dropped or padded samples in the meter's
-    /// window.
+    /// Audio pulled per capture tick for idle (non-playing) meters. 1600 samples is
+    /// one 33 ms tick at 48 kHz.
     private nonisolated static let audioSamplesPerTick: Int32 = 1600
-
-    /// Pull one block of audio at the source's native rate and channel count, and record
-    /// its peaks. Audio is metered only. Nothing is played back.
-    private nonisolated static func meterAudio(
-        framesync: NDIlib_framesync_instance_t,
-        into meter: AudioLevelMeter
-    ) {
-        var audioFrame = NDIlib_audio_frame_v2_t()
-        NDIlib_framesync_capture_audio(framesync, &audioFrame, 0, 0, audioSamplesPerTick)
-        if let data = audioFrame.p_data, audioFrame.no_channels > 0, audioFrame.no_samples > 0 {
-            meter.record(peaks: AudioLevelMeter.peaks(
-                planar: UnsafePointer(data),
-                channelStrideInBytes: Int(audioFrame.channel_stride_in_bytes),
-                channels: Int(audioFrame.no_channels),
-                samples: Int(audioFrame.no_samples)
-            ))
-        }
-        NDIlib_framesync_free_audio(framesync, &audioFrame)
-    }
 
     /// Drop bookkeeping for a receiver, but only if a newer one has not taken its slot
     /// (a bandwidth swap replaces the handle while the old stream is still terminating).
