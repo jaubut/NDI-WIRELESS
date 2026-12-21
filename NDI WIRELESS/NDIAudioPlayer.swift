@@ -35,7 +35,15 @@ nonisolated protocol NDIAudioPullSource: AnyObject, Sendable {
 /// Kept free of NDI C types so the simulator build and unit tests can exercise every
 /// channel layout, stride, truncation, and silence path directly.
 nonisolated enum NDIAudioBufferCopy {
-    /// Copy planar Float32 samples into stereo `leftOut` and `rightOut` buffers.
+    /// Linear playback gain converting NDI planar Float32 (where `1.0` is +4 dBu with
+    /// `AudioLevelMeter.headroomDB` of headroom) to Core Audio / `AVAudioEngine`
+    /// full-scale (`±1.0 = 0 dBFS`). Derived from `AudioLevelMeter.headroomDB` so
+    /// playback and metering share one calibration knob (`0.1` for 20 dB headroom).
+    static let playbackGain: Float = powf(10.0, -AudioLevelMeter.headroomDB / 20.0)
+
+    /// Copy planar Float32 samples into stereo `leftOut` and `rightOut` buffers, scaling
+    /// playback by `playbackGain`, sanitizing non-finite values to `0`, and clamping
+    /// playback output to `[-1.0, 1.0]`.
     ///
     /// - Mono (`channelCount == 1`): duplicates channel 0 into both L and R.
     /// - Stereo (`channelCount == 2`) or multi-channel (`channelCount > 2`): copies
@@ -44,7 +52,8 @@ nonisolated enum NDIAudioBufferCopy {
     /// - Short frame (`sampleCount < frameCount`): copies available samples and
     ///   zero-fills the remaining tail so no stale samples or clicks escape.
     ///
-    /// - Returns: Linear `(leftPeak, rightPeak)` for metering, or `nil` when silence was filled.
+    /// - Returns: Unscaled linear `(leftPeak, rightPeak)` for `AudioLevelMeter`
+    ///   (which applies `headroomDB` itself), or `nil` when silence was filled.
     @discardableResult
     static func copyPlanarFloat32(
         from sourceData: UnsafeRawPointer?,
@@ -57,7 +66,8 @@ nonisolated enum NDIAudioBufferCopy {
     ) -> (leftPeak: Float, rightPeak: Float)? {
         guard frameCount > 0 else { return nil }
 
-        let fullByteCount = frameCount * MemoryLayout<Float>.stride
+        let sampleStride = MemoryLayout<Float>.stride
+        let fullByteCount = frameCount * sampleStride
 
         guard let sourceData, channelCount > 0, sampleCount > 0 else {
             memset(leftOut, 0, fullByteCount)
@@ -66,7 +76,7 @@ nonisolated enum NDIAudioBufferCopy {
         }
 
         let copyCount = min(sampleCount, frameCount)
-        let copyByteCount = copyCount * MemoryLayout<Float>.stride
+        let copyByteCount = copyCount * sampleStride
 
         // Multi-channel planar buffers must have a stride large enough to hold channel 0
         // without overlapping channel 1. For mono, a stride of 0 is tolerated; any
@@ -83,42 +93,48 @@ nonisolated enum NDIAudioBufferCopy {
             return nil
         }
 
-        // Channel 0 -> Left
-        memcpy(leftOut, sourceData, copyByteCount)
-
-        if channelCount == 1 {
-            // Mono: duplicate channel 0 into Right
-            memcpy(rightOut, sourceData, copyByteCount)
-        } else {
-            // Stereo or multi-channel (>2): channel 1 -> Right
-            let ch1Ptr = sourceData.advanced(by: channelStrideInBytes)
-            memcpy(rightOut, ch1Ptr, copyByteCount)
-        }
-
-        // Zero-fill any tail beyond `copyCount`
-        if copyCount < frameCount {
-            let tailBytes = (frameCount - copyCount) * MemoryLayout<Float>.stride
-            memset(leftOut.advanced(by: copyCount), 0, tailBytes)
-            memset(rightOut.advanced(by: copyCount), 0, tailBytes)
-        }
-
-        // Compute linear peaks without allocating
+        let gain = Self.playbackGain
         var leftPeak: Float = 0
+
+        // Channel 0 -> Left (scaled & clamped for playback; unscaled finite peak for meter)
         for i in 0..<copyCount {
-            let sample = abs(leftOut[i])
-            if sample > leftPeak { leftPeak = sample }
+            let raw = sourceData.loadUnaligned(fromByteOffset: i * sampleStride, as: Float.self)
+            if raw.isFinite {
+                let mag = abs(raw)
+                if mag > leftPeak { leftPeak = mag }
+                leftOut[i] = min(1.0, max(-1.0, raw * gain))
+            } else {
+                leftOut[i] = 0
+            }
         }
 
         let rightPeak: Float
         if channelCount == 1 {
+            // Mono: duplicate scaled & sanitized Left into Right
+            memcpy(rightOut, leftOut, copyByteCount)
             rightPeak = leftPeak
         } else {
+            // Stereo or multi-channel (>2): channel 1 -> Right
+            let ch1Base = sourceData.advanced(by: channelStrideInBytes)
             var peak: Float = 0
             for i in 0..<copyCount {
-                let sample = abs(rightOut[i])
-                if sample > peak { peak = sample }
+                let raw = ch1Base.loadUnaligned(fromByteOffset: i * sampleStride, as: Float.self)
+                if raw.isFinite {
+                    let mag = abs(raw)
+                    if mag > peak { peak = mag }
+                    rightOut[i] = min(1.0, max(-1.0, raw * gain))
+                } else {
+                    rightOut[i] = 0
+                }
             }
             rightPeak = peak
+        }
+
+        // Zero-fill any tail beyond `copyCount`
+        if copyCount < frameCount {
+            let tailBytes = (frameCount - copyCount) * sampleStride
+            memset(leftOut.advanced(by: copyCount), 0, tailBytes)
+            memset(rightOut.advanced(by: copyCount), 0, tailBytes)
         }
 
         return (leftPeak, rightPeak)

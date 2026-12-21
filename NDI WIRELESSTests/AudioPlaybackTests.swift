@@ -12,8 +12,13 @@ import Testing
 @testable import NDI_WIRELESS
 
 struct NDIAudioBufferCopyTests {
+    private func approxEqual(_ lhs: [Float], _ rhs: [Float], tolerance: Float = 1e-5) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { abs($0 - $1) <= tolerance }
+    }
+
     @Test func monoDuplicatesChannelZeroToLeftAndRight() {
-        let mono: [Float] = [0.25, -0.5, 0.75, -0.1]
+        let mono: [Float] = [2.5, -5.0, 7.5, -1.0]
         var left = [Float](repeating: 99, count: 4)
         var right = [Float](repeating: 99, count: 4)
 
@@ -33,18 +38,19 @@ struct NDIAudioBufferCopyTests {
             }
         }
 
-        #expect(left == mono)
-        #expect(right == mono)
-        #expect(peaks?.leftPeak == 0.75)
-        #expect(peaks?.rightPeak == 0.75)
+        let expected = mono.map { $0 * NDIAudioBufferCopy.playbackGain }
+        #expect(approxEqual(left, expected))
+        #expect(approxEqual(right, expected))
+        #expect(peaks?.leftPeak == 7.5)
+        #expect(peaks?.rightPeak == 7.5)
     }
 
     @Test func stereoCopiesChannelsHonoringPaddedChannelStride() {
         // Stride of 5 floats per channel with 3 valid samples; padding holds 99.0 which
         // must never be copied or read.
         let planar: [Float] = [
-            0.1, -0.4, 0.2, 99.0, 99.0,
-            -0.3, 0.6, -0.2, 99.0, 99.0,
+            1.0, -4.0, 2.0, 99.0, 99.0,
+            -3.0, 6.0, -2.0, 99.0, 99.0,
         ]
         var left = [Float](repeating: -1, count: 3)
         var right = [Float](repeating: -1, count: 3)
@@ -65,19 +71,19 @@ struct NDIAudioBufferCopyTests {
             }
         }
 
-        #expect(left == [0.1, -0.4, 0.2])
-        #expect(right == [-0.3, 0.6, -0.2])
-        #expect(peaks?.leftPeak == 0.4)
-        #expect(peaks?.rightPeak == 0.6)
+        #expect(approxEqual(left, [0.1, -0.4, 0.2]))
+        #expect(approxEqual(right, [-0.3, 0.6, -0.2]))
+        #expect(peaks?.leftPeak == 4.0)
+        #expect(peaks?.rightPeak == 6.0)
     }
 
     @Test func multiChannelCopiesFirstTwoChannelsAndIgnoresRest() {
         // 4 channels, 2 samples each, stride 2 floats.
         let planar: [Float] = [
-            0.1, 0.2,     // ch 0 -> L
-            -0.5, 0.3,    // ch 1 -> R
-            0.9, 0.9,     // ch 2 (ignored)
-            -0.9, -0.9,   // ch 3 (ignored)
+            1.0, 2.0,     // ch 0 -> L
+            -5.0, 3.0,    // ch 1 -> R
+            9.0, 9.0,     // ch 2 (ignored)
+            -9.0, -9.0,   // ch 3 (ignored)
         ]
         var left = [Float](repeating: 0, count: 2)
         var right = [Float](repeating: 0, count: 2)
@@ -98,10 +104,10 @@ struct NDIAudioBufferCopyTests {
             }
         }
 
-        #expect(left == [0.1, 0.2])
-        #expect(right == [-0.5, 0.3])
-        #expect(peaks?.leftPeak == 0.2)
-        #expect(peaks?.rightPeak == 0.5)
+        #expect(approxEqual(left, [0.1, 0.2]))
+        #expect(approxEqual(right, [-0.5, 0.3]))
+        #expect(peaks?.leftPeak == 2.0)
+        #expect(peaks?.rightPeak == 5.0)
     }
 
     @Test func zeroSamplesAndNilDataZeroFillSilenceCleanly() {
@@ -150,8 +156,8 @@ struct NDIAudioBufferCopyTests {
 
     @Test func shortFrameZeroFillsRemainingTail() {
         let planar: [Float] = [
-            0.2, 0.4,
-            -0.3, -0.6,
+            2.0, 4.0,
+            -3.0, -6.0,
         ]
         var left: [Float] = [9, 9, 9, 9]
         var right: [Float] = [9, 9, 9, 9]
@@ -172,10 +178,116 @@ struct NDIAudioBufferCopyTests {
             }
         }
 
-        #expect(left == [0.2, 0.4, 0, 0])
-        #expect(right == [-0.3, -0.6, 0, 0])
-        #expect(peaks?.leftPeak == 0.4)
-        #expect(peaks?.rightPeak == 0.6)
+        #expect(approxEqual(left, [0.2, 0.4, 0, 0]))
+        #expect(approxEqual(right, [-0.3, -0.6, 0, 0]))
+        #expect(peaks?.leftPeak == 4.0)
+        #expect(peaks?.rightPeak == 6.0)
+    }
+
+    @Test func fullScaleNDIZeroDBFSPlaysAtUnityWithoutClippingAndReportsFullScaleMeter() {
+        // Under NDI's +20 dB headroom convention, ±10.0 linear is 0 dBFS.
+        let planar: [Float] = [
+            10.0, -10.0,
+            -10.0, 10.0,
+        ]
+        var left = [Float](repeating: 0, count: 2)
+        var right = [Float](repeating: 0, count: 2)
+
+        let peaks = planar.withUnsafeBytes { raw in
+            left.withUnsafeMutableBufferPointer { lBuf in
+                right.withUnsafeMutableBufferPointer { rBuf in
+                    NDIAudioBufferCopy.copyPlanarFloat32(
+                        from: raw.baseAddress,
+                        channelStrideInBytes: 2 * MemoryLayout<Float>.stride,
+                        channelCount: 2,
+                        sampleCount: 2,
+                        toLeft: lBuf.baseAddress!,
+                        toRight: rBuf.baseAddress!,
+                        frameCount: 2
+                    )
+                }
+            }
+        }
+
+        #expect(approxEqual(left, [1.0, -1.0]))
+        #expect(approxEqual(right, [-1.0, 1.0]))
+        #expect(peaks?.leftPeak == 10.0)
+        #expect(peaks?.rightPeak == 10.0)
+        #expect(AudioLevelMeter.dbfs(peaks?.leftPeak ?? 0) == 0.0)
+
+        let meter = AudioLevelMeter()
+        meter.tryRecordStereo(left: peaks?.leftPeak ?? 0, right: peaks?.rightPeak ?? 0, at: 1)
+        let snapshot = meter.snapshot(at: 1)
+        #expect(snapshot?.channels == [0.0, 0.0])
+        #expect(snapshot?.isClipped == true)
+    }
+
+    @Test func nominalPlus4dBuSignalPlaysAtMinus20dBFSWithoutClipping() {
+        // Under NDI's +20 dB headroom convention, ±1.0 linear is +4 dBu (-20 dBFS).
+        let planar: [Float] = [
+            1.0, -1.0,
+            -1.0, 1.0,
+        ]
+        var left = [Float](repeating: 0, count: 2)
+        var right = [Float](repeating: 0, count: 2)
+
+        let peaks = planar.withUnsafeBytes { raw in
+            left.withUnsafeMutableBufferPointer { lBuf in
+                right.withUnsafeMutableBufferPointer { rBuf in
+                    NDIAudioBufferCopy.copyPlanarFloat32(
+                        from: raw.baseAddress,
+                        channelStrideInBytes: 2 * MemoryLayout<Float>.stride,
+                        channelCount: 2,
+                        sampleCount: 2,
+                        toLeft: lBuf.baseAddress!,
+                        toRight: rBuf.baseAddress!,
+                        frameCount: 2
+                    )
+                }
+            }
+        }
+
+        #expect(approxEqual(left, [0.1, -0.1]))
+        #expect(approxEqual(right, [-0.1, 0.1]))
+        #expect(peaks?.leftPeak == 1.0)
+        #expect(peaks?.rightPeak == 1.0)
+        #expect(AudioLevelMeter.dbfs(peaks?.leftPeak ?? 0) == -20.0)
+
+        let meter = AudioLevelMeter()
+        meter.tryRecordStereo(left: peaks?.leftPeak ?? 0, right: peaks?.rightPeak ?? 0, at: 1)
+        let snapshot = meter.snapshot(at: 1)
+        #expect(snapshot?.channels == [-20.0, -20.0])
+        #expect(snapshot?.isClipped == false)
+    }
+
+    @Test func overFullScaleAndNonFiniteSamplesAreSafelyClampedAndSanitized() {
+        let planar: [Float] = [
+            15.0, -15.0, .nan, .infinity,
+            -.infinity, 15.0, -15.0, .nan,
+        ]
+        var left = [Float](repeating: 99, count: 4)
+        var right = [Float](repeating: 99, count: 4)
+
+        let peaks = planar.withUnsafeBytes { raw in
+            left.withUnsafeMutableBufferPointer { lBuf in
+                right.withUnsafeMutableBufferPointer { rBuf in
+                    NDIAudioBufferCopy.copyPlanarFloat32(
+                        from: raw.baseAddress,
+                        channelStrideInBytes: 4 * MemoryLayout<Float>.stride,
+                        channelCount: 2,
+                        sampleCount: 4,
+                        toLeft: lBuf.baseAddress!,
+                        toRight: rBuf.baseAddress!,
+                        frameCount: 4
+                    )
+                }
+            }
+        }
+
+        #expect(approxEqual(left, [1.0, -1.0, 0.0, 0.0]))
+        #expect(approxEqual(right, [0.0, 1.0, -1.0, 0.0]))
+        #expect(peaks?.leftPeak == 15.0)
+        #expect(peaks?.rightPeak == 15.0)
     }
 
     @Test func malformedStereoStrideZeroFillsSilence() {
