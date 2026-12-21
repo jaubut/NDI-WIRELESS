@@ -6,6 +6,7 @@
 //  and the single-active-audio-source operator state machine.
 //
 
+import AVFoundation
 import CoreGraphics
 import Foundation
 import Testing
@@ -331,6 +332,95 @@ struct NDIAudioBufferCopyTests {
         meter.tryRecordStereo(left: 0, right: 0, at: 11)
         let decayed = meter.snapshot(at: 11)
         #expect(abs((decayed?.channels[1] ?? 0) - (-AudioLevelMeter.releaseDBPerSecond)) < 0.01)
+    }
+
+    @Test func renderBlockAndSourceNodeExecuteOffMainThreadWithoutActorIsolationTrap() async throws {
+        nonisolated final class TestPullSource: NDIAudioPullSource {
+            let leftValue: Float
+            let rightValue: Float
+            init(leftValue: Float, rightValue: Float) {
+                self.leftValue = leftValue
+                self.rightValue = rightValue
+            }
+            func pullStereoAudio(
+                sampleRate: Int32,
+                left: UnsafeMutablePointer<Float>,
+                right: UnsafeMutablePointer<Float>,
+                frameCount: Int
+            ) -> Bool {
+                for i in 0..<frameCount {
+                    left[i] = leftValue
+                    right[i] = rightValue
+                }
+                return true
+            }
+        }
+
+        let slot = ActiveAudioSourceSlot()
+        slot.set(TestPullSource(leftValue: 0.25, rightValue: -0.5))
+
+        // 1. Direct AVAudioSourceNodeRenderBlock invocation on a background queue.
+        let renderBlock = NDIAudioPlayer.makeRenderBlock(slot: slot, requestedRate: 48_000)
+        let (status, isSilent, ranOffMain, leftSample, rightSample) = await withCheckedContinuation {
+            (continuation: CheckedContinuation<(OSStatus, Bool, Bool, Float, Float), Never>) in
+            DispatchQueue.global(qos: .userInteractive).async {
+                let offMain = !Thread.isMainThread
+                let frameCount: AVAudioFrameCount = 64
+                guard let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2),
+                      let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+                    continuation.resume(returning: (-1, true, offMain, 0, 0))
+                    return
+                }
+                pcmBuffer.frameLength = frameCount
+
+                var silence: ObjCBool = true
+                var timestamp = AudioTimeStamp()
+                let result = renderBlock(&silence, &timestamp, frameCount, pcmBuffer.mutableAudioBufferList)
+                let l = pcmBuffer.floatChannelData?[0][0] ?? 0
+                let r = pcmBuffer.floatChannelData?[1][0] ?? 0
+                continuation.resume(returning: (result, silence.boolValue, offMain, l, r))
+            }
+        }
+
+        #expect(ranOffMain)
+        #expect(status == noErr)
+        #expect(!isSilent)
+        #expect(abs(leftSample - 0.25) < 1e-5)
+        #expect(abs(rightSample - -0.5) < 1e-5)
+
+        // 2. End-to-end AVAudioSourceNode render through AVAudioEngine offline mode off-main-thread.
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let engine = AVAudioEngine()
+        let node = NDIAudioPlayer.makeSourceNode(format: format, slot: slot, requestedRate: 48_000)
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 128)
+        try engine.start()
+
+        let (offlineOK, offlineOffMain, offlineLeft, offlineRight) = await withCheckedContinuation {
+            (continuation: CheckedContinuation<(Bool, Bool, Float, Float), Never>) in
+            DispatchQueue.global(qos: .userInteractive).async {
+                let offMain = !Thread.isMainThread
+                guard let outBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128) else {
+                    continuation.resume(returning: (false, offMain, 0, 0))
+                    return
+                }
+                do {
+                    let renderStatus = try engine.renderOffline(64, to: outBuffer)
+                    let l = outBuffer.floatChannelData?[0][0] ?? 0
+                    let r = outBuffer.floatChannelData?[1][0] ?? 0
+                    continuation.resume(returning: (renderStatus == .success, offMain, l, r))
+                } catch {
+                    continuation.resume(returning: (false, offMain, 0, 0))
+                }
+            }
+        }
+
+        engine.stop()
+        #expect(offlineOffMain)
+        #expect(offlineOK)
+        #expect(abs(offlineLeft - 0.25) < 1e-5)
+        #expect(abs(offlineRight - -0.5) < 1e-5)
     }
 }
 

@@ -160,7 +160,7 @@ nonisolated enum NDIAudioBufferCopy {
 ///
 /// The audio render thread uses `withLockIfAvailable` so it never blocks if the main
 /// actor is swapping or clearing the source.
-private nonisolated final class ActiveAudioSourceSlot: Sendable {
+nonisolated final class ActiveAudioSourceSlot: Sendable {
     private let source = Mutex<(any NDIAudioPullSource)?>(nil)
 
     func set(_ newSource: (any NDIAudioPullSource)?) {
@@ -270,20 +270,15 @@ final class NDIAudioPlayer {
         }
     }
 
-    @discardableResult
-    private func buildEngine(sampleRate: Double) -> Bool {
-        guard let format = AVAudioFormat(
-            standardFormatWithSampleRate: sampleRate,
-            channels: 2
-        ) else {
-            return false
-        }
-
-        let engine = AVAudioEngine()
-        let slot = self.sourceSlot
-        let requestedRate = Int32(sampleRate.rounded())
-
-        let node = AVAudioSourceNode(format: format) { isSilence, _, frameCount, audioBufferList -> OSStatus in
+    /// Construct the Core Audio render block in an explicitly `nonisolated` context so
+    /// Swift 6 (`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`) never infers `@MainActor`
+    /// isolation or injects `_swift_task_checkIsolatedSwift` into the `@convention(block)`
+    /// thunk executed on Core Audio's real-time IO thread.
+    nonisolated static func makeRenderBlock(
+        slot: ActiveAudioSourceSlot,
+        requestedRate: Int32
+    ) -> AVAudioSourceNodeRenderBlock {
+        { @Sendable isSilence, _, frameCount, audioBufferList -> OSStatus in
             let frames = Int(frameCount)
             let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
 
@@ -314,6 +309,37 @@ final class NDIAudioPlayer {
 
             return noErr
         }
+    }
+
+    /// Construct the `AVAudioSourceNode` in a `nonisolated` context with the real-time
+    /// render block.
+    nonisolated static func makeSourceNode(
+        format: AVAudioFormat,
+        slot: ActiveAudioSourceSlot,
+        requestedRate: Int32
+    ) -> AVAudioSourceNode {
+        AVAudioSourceNode(
+            format: format,
+            renderBlock: makeRenderBlock(slot: slot, requestedRate: requestedRate)
+        )
+    }
+
+    @discardableResult
+    private func buildEngine(sampleRate: Double) -> Bool {
+        guard let format = AVAudioFormat(
+            standardFormatWithSampleRate: sampleRate,
+            channels: 2
+        ) else {
+            return false
+        }
+
+        let engine = AVAudioEngine()
+        let requestedRate = Int32(sampleRate.rounded())
+        let node = Self.makeSourceNode(
+            format: format,
+            slot: sourceSlot,
+            requestedRate: requestedRate
+        )
 
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: format)
