@@ -111,6 +111,10 @@ protocol NDIService: AnyObject {
     /// Pulled by the meter view at its own redraw rate, like `stats(for:)`. Never pushed.
     func audioLevels(for source: NDISource) -> AudioLevels?
 
+    /// Select the single source whose live audio should play through the device output,
+    /// or `nil` to mute and deactivate audio playback.
+    func setAudioPlaybackSource(_ source: NDISource?)
+
     /// The sender advertises PTZ control (`NDIlib_recv_ptz_is_supported`). False when
     /// nothing is receiving the source.
     func isPTZSupported(_ source: NDISource) -> Bool

@@ -115,6 +115,7 @@ private final class SpyNDIService: NDIService {
 
     // Not exercised here; present so the double conforms.
     func audioLevels(for source: NDISource) -> AudioLevels? { nil }
+    func setAudioPlaybackSource(_ source: NDISource?) {}
     func isPTZSupported(_ source: NDISource) -> Bool { false }
     func sendPTZ(_ command: PTZCommand, to source: NDISource) -> Bool { false }
 

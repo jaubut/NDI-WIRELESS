@@ -136,6 +136,21 @@ final class CompositeNDIService: NDIService {
         service(for: source.id).audioLevels(for: source)
     }
 
+    func setAudioPlaybackSource(_ source: NDISource?) {
+        guard let source else {
+            real.setAudioPlaybackSource(nil)
+            demo.setAudioPlaybackSource(nil)
+            return
+        }
+        if Self.isDemo(source.id) {
+            real.setAudioPlaybackSource(nil)
+            demo.setAudioPlaybackSource(source)
+        } else {
+            demo.setAudioPlaybackSource(nil)
+            real.setAudioPlaybackSource(source)
+        }
+    }
+
     func isPTZSupported(_ source: NDISource) -> Bool {
         service(for: source.id).isPTZSupported(source)
     }

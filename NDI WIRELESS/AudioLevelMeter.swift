@@ -88,6 +88,27 @@ nonisolated final class AudioLevelMeter: Sendable {
         }
     }
 
+    /// Real-time-safe stereo peak update for the audio render callback.
+    ///
+    /// Uses `withLockIfAvailable` so it never blocks the audio thread, and mutates the
+    /// two-element buffer in place once initialized to avoid heap allocations.
+    func tryRecordStereo(left: Float, right: Float, at now: Double = FrameStatsAccumulator.now()) {
+        let leftDB = Self.dbfs(left)
+        let rightDB = Self.dbfs(right)
+        let clipped = leftDB >= 0 || rightDB >= 0
+        _ = state.withLockIfAvailable { (s: inout State) -> Void in
+            if s.levels.count == 2 {
+                let drop = s.updatedAt.map { Float(max(0, now - $0)) * Self.releaseDBPerSecond } ?? 0
+                s.levels[0] = max(max(Self.floorDB, s.levels[0] - drop), leftDB)
+                s.levels[1] = max(max(Self.floorDB, s.levels[1] - drop), rightDB)
+            } else {
+                s.levels = [leftDB, rightDB]
+            }
+            s.updatedAt = now
+            if clipped { s.clippedAt = now }
+        }
+    }
+
     /// The meters as they stand now, or nil before any audio has been recorded.
     func snapshot(at now: Double = FrameStatsAccumulator.now()) -> AudioLevels? {
         state.withLock { (s: inout State) -> AudioLevels? in

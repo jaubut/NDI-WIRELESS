@@ -92,6 +92,12 @@ final class MockNDIService: NDIService {
     /// the tests read.
     private(set) var sentPTZCommands: [(sourceID: String, command: PTZCommand)] = []
 
+    /// The source currently selected for live audio playback, or `nil` when muted.
+    private(set) var activeAudioSourceID: String?
+
+    /// Full history of `setAudioPlaybackSource` calls (nil = mute). For tests.
+    private(set) var audioPlaybackHistory: [String?] = []
+
     /// When set, this is the whole of what the mock discovers and nothing else is ever
     /// yielded. Used for the built-in demo source in the shipping build, where a second
     /// invented camera would be a lie about what the app found on the network.
@@ -256,6 +262,11 @@ final class MockNDIService: NDIService {
         receiverStates[source.id]?.audio.snapshot()
     }
 
+    func setAudioPlaybackSource(_ source: NDISource?) {
+        activeAudioSourceID = source?.id
+        audioPlaybackHistory.append(source?.id)
+    }
+
     func isPTZSupported(_ source: NDISource) -> Bool {
         receiverStates[source.id] != nil && ptzSourceIDs.contains(source.id)
     }
@@ -270,11 +281,15 @@ final class MockNDIService: NDIService {
     }
 
     func stopReceiving(from source: NDISource) {
+        if activeAudioSourceID == source.id {
+            activeAudioSourceID = nil
+        }
         activeReceivers.remove(source.id)
         receiverStates.removeValue(forKey: source.id)?.cancel()
     }
 
     func stopAll() {
+        activeAudioSourceID = nil
         activeReceivers.removeAll()
         for receiver in receiverStates.values {
             receiver.cancel()
