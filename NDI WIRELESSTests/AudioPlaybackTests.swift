@@ -389,34 +389,40 @@ struct NDIAudioBufferCopyTests {
         #expect(abs(rightSample - -0.5) < 1e-5)
 
         // 2. End-to-end AVAudioSourceNode render through AVAudioEngine offline mode off-main-thread.
-        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
-        let engine = AVAudioEngine()
-        let node = NDIAudioPlayer.makeSourceNode(format: format, slot: slot, requestedRate: 48_000)
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 128)
-        try engine.start()
-
+        // Construct, run, and stop the non-Sendable AVAudioEngine/AVAudioFormat entirely
+        // on the background queue so the @Sendable closure captures only `slot` (Sendable).
         let (offlineOK, offlineOffMain, offlineLeft, offlineRight) = await withCheckedContinuation {
             (continuation: CheckedContinuation<(Bool, Bool, Float, Float), Never>) in
             DispatchQueue.global(qos: .userInteractive).async {
                 let offMain = !Thread.isMainThread
-                guard let outBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128) else {
+                guard let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2),
+                      let outBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 128) else {
                     continuation.resume(returning: (false, offMain, 0, 0))
                     return
                 }
+                let engine = AVAudioEngine()
+                let node = NDIAudioPlayer.makeSourceNode(
+                    format: format,
+                    slot: slot,
+                    requestedRate: 48_000
+                )
+                engine.attach(node)
+                engine.connect(node, to: engine.mainMixerNode, format: format)
                 do {
+                    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 128)
+                    try engine.start()
+                    defer { engine.stop() }
                     let renderStatus = try engine.renderOffline(64, to: outBuffer)
                     let l = outBuffer.floatChannelData?[0][0] ?? 0
                     let r = outBuffer.floatChannelData?[1][0] ?? 0
                     continuation.resume(returning: (renderStatus == .success, offMain, l, r))
                 } catch {
+                    engine.stop()
                     continuation.resume(returning: (false, offMain, 0, 0))
                 }
             }
         }
 
-        engine.stop()
         #expect(offlineOffMain)
         #expect(offlineOK)
         #expect(abs(offlineLeft - 0.25) < 1e-5)

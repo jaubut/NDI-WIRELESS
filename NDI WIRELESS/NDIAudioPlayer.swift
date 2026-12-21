@@ -270,6 +270,16 @@ final class NDIAudioPlayer {
         }
     }
 
+    /// Explicit `@Sendable` Swift function type for the real-time audio render callback.
+    /// Bridges directly to `AVAudioSourceNodeRenderBlock` inside `makeSourceNode` without
+    /// inheriting `@MainActor` isolation or triggering non-Sendable capture diagnostics.
+    typealias RenderBlock = @Sendable (
+        UnsafeMutablePointer<ObjCBool>,
+        UnsafePointer<AudioTimeStamp>,
+        AVAudioFrameCount,
+        UnsafeMutablePointer<AudioBufferList>
+    ) -> OSStatus
+
     /// Construct the Core Audio render block in an explicitly `nonisolated` context so
     /// Swift 6 (`SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`) never infers `@MainActor`
     /// isolation or injects `_swift_task_checkIsolatedSwift` into the `@convention(block)`
@@ -277,7 +287,7 @@ final class NDIAudioPlayer {
     nonisolated static func makeRenderBlock(
         slot: ActiveAudioSourceSlot,
         requestedRate: Int32
-    ) -> AVAudioSourceNodeRenderBlock {
+    ) -> RenderBlock {
         { @Sendable isSilence, _, frameCount, audioBufferList -> OSStatus in
             let frames = Int(frameCount)
             let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
